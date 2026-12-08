@@ -245,6 +245,18 @@ class PrintDesk(Gtk.Application):
         self.preview_picture.set_vexpand(True)
         self.preview_picture.set_visible(False)
         self.preview_box.append(self.preview_picture)
+        self.preview_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.preview_controls.set_halign(Gtk.Align.CENTER)
+        self.preview_prev = Gtk.Button(label="← Previous")
+        self.preview_prev.connect("clicked", self.previous_preview_page)
+        self.preview_next = Gtk.Button(label="Next →")
+        self.preview_next.connect("clicked", self.next_preview_page)
+        self.preview_page_label = Gtk.Label(label="Page —")
+        self.preview_controls.append(self.preview_prev)
+        self.preview_controls.append(self.preview_page_label)
+        self.preview_controls.append(self.preview_next)
+        self.preview_controls.set_visible(False)
+        self.preview_box.append(self.preview_controls)
         self.preview_label = Gtk.Label(
             label="Choose a PDF or image to see its preview",
             xalign=0.5,
@@ -349,8 +361,8 @@ class PrintDesk(Gtk.Application):
                 self.update_preview(self.files[0], len(self.files))
         dialog.destroy()
 
-    def update_preview(self, path, file_count=1):
-        """Render an image or the first page of a PDF for the live preview."""
+    def update_preview(self, path, file_count=1, page=1):
+        """Render an image or the requested PDF page for the live preview."""
         if not hasattr(self, "preview_label"):
             return
         self._preview_generation = getattr(self, "_preview_generation", 0) + 1
@@ -359,6 +371,9 @@ class PrintDesk(Gtk.Application):
         self.preview_picture.set_paintable(None)
         suffix = Path(path).suffix.lower()
         self._preview_source = path
+        self._preview_page = max(1, int(page))
+        self._preview_page_count = 1
+        self.preview_controls.set_visible(False)
         self.preview_label.set_text("Preparing preview…")
 
         def worker():
@@ -373,14 +388,29 @@ class PrintDesk(Gtk.Application):
                     GLib.idle_add(self.finish_preview, generation, None, message, file_count)
                     return
                 temp_dir = tempfile.mkdtemp(prefix="printdesk-preview-")
+                import shutil
+                pdfinfo = shutil.which("pdfinfo")
+                page_count = 1
+                if pdfinfo:
+                    info_rc, info = run([pdfinfo, path], timeout=12)
+                    if info_rc == 0:
+                        for line in info.splitlines():
+                            if line.lower().startswith("pages:"):
+                                try:
+                                    page_count = max(1, int(line.split(":", 1)[1].strip()))
+                                except ValueError:
+                                    pass
+                                break
+                page_number = min(self._preview_page, page_count)
                 output = os.path.join(temp_dir, "page")
                 rc, out = run([
-                    renderer, "-f", "1", "-singlefile", "-scale-to", "1100",
-                    "-png", path, output
+                    renderer, "-f", str(page_number), "-l", str(page_number),
+                    "-singlefile", "-scale-to", "1100", "-png", path, output
                 ], timeout=25)
                 rendered = output + ".png"
                 if rc != 0 or not os.path.isfile(rendered):
-                    message = "Could not render this PDF. It may be damaged or password-protected."
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    message = "Could not render this PDF page. It may be damaged or password-protected."
                     GLib.idle_add(self.finish_preview, generation, None, message, file_count)
                     return
                 preview_path = rendered
@@ -388,11 +418,11 @@ class PrintDesk(Gtk.Application):
                 message = "Preview supports PDF and common image files."
                 GLib.idle_add(self.finish_preview, generation, None, message, file_count)
                 return
-            GLib.idle_add(self.finish_preview, generation, preview_path, message, file_count, temp_dir)
+            GLib.idle_add(self.finish_preview, generation, preview_path, message, file_count, temp_dir, locals().get("page_count", 1), locals().get("page_number", 1))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def finish_preview(self, generation, preview_path, message, file_count, temp_dir=None):
+    def finish_preview(self, generation, preview_path, message, file_count, temp_dir=None, page_count=1, page_number=1):
         if generation != getattr(self, "_preview_generation", 0):
             if temp_dir:
                 import shutil
@@ -406,8 +436,14 @@ class PrintDesk(Gtk.Application):
                 texture = Gdk.Texture.new_from_filename(preview_path)
                 self.preview_picture.set_paintable(texture)
                 self.preview_picture.set_visible(True)
-                name = os.path.basename(getattr(self, "_preview_source", "") or preview_path)
-                note = f"Previewing first file — {file_count} file(s) selected"
+                self._preview_page_count = page_count
+                self._preview_page = page_number
+                is_pdf = Path(getattr(self, "_preview_source", "")).suffix.lower() == ".pdf"
+                self.preview_controls.set_visible(is_pdf and page_count > 1)
+                self.preview_prev.set_sensitive(page_number > 1)
+                self.preview_next.set_sensitive(page_number < page_count)
+                self.preview_page_label.set_text(f"Page {page_number} of {page_count}")
+                note = f"Previewing selected file — {file_count} file(s) selected"
                 self.preview_label.set_text(note)
                 if temp_dir:
                     old_dir = getattr(self, "_preview_temp_dir", None)
@@ -419,6 +455,14 @@ class PrintDesk(Gtk.Application):
                 self.preview_label.set_text(f"Could not load preview: {exc}")
                 self.preview_picture.set_visible(False)
         return GLib.SOURCE_REMOVE
+
+    def previous_preview_page(self, *_):
+        if getattr(self, "_preview_page", 1) > 1:
+            self.update_preview(self._preview_source, len(getattr(self, "files", [self._preview_source])), self._preview_page - 1)
+
+    def next_preview_page(self, *_):
+        if getattr(self, "_preview_page", 1) < getattr(self, "_preview_page_count", 1):
+            self.update_preview(self._preview_source, len(getattr(self, "files", [self._preview_source])), self._preview_page + 1)
 
     def print_selected(self, *_):
         if not getattr(self, "files", []):
