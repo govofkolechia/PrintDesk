@@ -55,6 +55,8 @@ class PrintDesk(Gtk.Application):
         self.printer_timer = None
         self.printer_online = False
         self.network_check_running = False
+        self.last_printer_online = None
+        self.details_timer = None
         self.connect("activate", self.on_activate)
         self.connect("open", self.on_open)
 
@@ -85,16 +87,21 @@ class PrintDesk(Gtk.Application):
         box.set_halign(Gtk.Align.CENTER); box.set_valign(Gtk.Align.CENTER)
         box.set_margin_top(28); box.set_margin_bottom(28)
         icon = Gtk.Image.new_from_icon_name("printer-symbolic")
-        icon.set_pixel_size(64)
+        icon.set_pixel_size(72)
+        icon.add_css_class("splash-icon")
         box.append(icon)
         title = Gtk.Label(label="PrintDesk")
         title.add_css_class("splash-title")
         box.append(title)
-        sub = Gtk.Label(label="Print smarter. On Linux.")
+        sub = Gtk.Label(label="Your printing, under control.")
         sub.add_css_class("muted")
         box.append(sub)
-        spin = Gtk.Spinner(); spin.start()
+        spin = Gtk.Spinner()
+        spin.start()
         box.append(spin)
+        loading = Gtk.Label(label="Connecting to CUPS…")
+        loading.add_css_class("muted")
+        box.append(loading)
         return box
 
     def finish_startup(self, splash):
@@ -126,6 +133,8 @@ class PrintDesk(Gtk.Application):
             ("Home", "go-home-symbolic", "home"),
             ("Print Queue", "view-list-symbolic", "queue"),
             ("Appearance", "applications-graphics-symbolic", "appearance"),
+            ("Printer Details", "printer-symbolic", "details"),
+            ("Print History", "document-open-recent-symbolic", "history"),
         ]:
             b = Gtk.Button()
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -142,9 +151,13 @@ class PrintDesk(Gtk.Application):
         self.home_page = self.make_home_page()
         self.queue_page = self.make_queue_page()
         self.appearance_page = self.make_appearance_page()
+        self.details_page = self.make_details_page()
+        self.history_page = self.make_history_page()
         self.stack.add_named(self.home_page, "home")
         self.stack.add_named(self.queue_page, "queue")
         self.stack.add_named(self.appearance_page, "appearance")
+        self.stack.add_named(self.details_page, "details")
+        self.stack.add_named(self.history_page, "history")
         body.append(self.stack)
         body.set_hexpand(True)
         outer.append(body)
@@ -406,7 +419,14 @@ class PrintDesk(Gtk.Application):
 
     def finish_printer_check(self, online, message):
         self.network_check_running = False
+        previous = self.last_printer_online
+        self.last_printer_online = online
         self.printer_online = online
+
+        if previous is False and online:
+            notification = Gio.Notification.new("Printer connected")
+            notification.set_body("PrintDesk can reach your printer again.")
+            self.send_notification("printer-reconnected", notification)
 
         self.status_label.set_text(
             ("● ONLINE — " if online else "● OFFLINE — ") + message
@@ -427,6 +447,107 @@ class PrintDesk(Gtk.Application):
             self.settings["printer"] = self.selected_printer()
             save_settings(self.settings)
 
+    def make_details_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        title = Gtk.Label(label="Printer details", xalign=0)
+        title.add_css_class("page-title")
+        title.set_margin_top(22)
+        title.set_margin_start(20)
+        page.append(title)
+
+        card = self.card("Device information",
+            "Live information reported by CUPS and, when available, the printer vendor tools.")
+        self.details_text = Gtk.Label(label="Details have not been refreshed yet.", xalign=0, yalign=0)
+        self.details_text.set_selectable(True)
+        self.details_text.set_wrap(True)
+        card.append(self.details_text)
+        refresh = Gtk.Button(label="Refresh details")
+        refresh.set_halign(Gtk.Align.START)
+        refresh.connect("clicked", lambda *_: self.refresh_details())
+        card.append(refresh)
+        page.append(card)
+        page.append(Gtk.Box(vexpand=True))
+        return page
+
+    def make_history_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        title = Gtk.Label(label="Print history", xalign=0)
+        title.add_css_class("page-title")
+        title.set_margin_top(22)
+        title.set_margin_start(20)
+        page.append(title)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.set_margin_start(20)
+        refresh = Gtk.Button(label="Refresh history")
+        refresh.connect("clicked", lambda *_: self.refresh_history())
+        row.append(refresh)
+        page.append(row)
+
+        self.history_text = Gtk.Label(
+            label="Completed jobs will appear here if CUPS retains job history.",
+            xalign=0, yalign=0
+        )
+        self.history_text.set_selectable(True)
+        self.history_text.set_wrap(True)
+        self.history_text.set_margin_start(20)
+        self.history_text.set_margin_top(12)
+        page.append(self.history_text)
+        page.append(Gtk.Box(vexpand=True))
+        return page
+
+    def refresh_details(self):
+        printer = self.selected_printer()
+        if not printer:
+            self.details_text.set_text("No printer is selected.")
+            return
+
+        self.details_text.set_text("Loading printer details…")
+
+        def worker():
+            sections = []
+            rc, info = run(["lpstat", "-l", "-p", printer], timeout=8)
+            sections.append("CUPS STATUS\n" + (info.strip() or "No status details returned."))
+            rc, uri = run(["lpstat", "-v", printer], timeout=8)
+            sections.append("DEVICE URI\n" + (uri.strip() or "Device URI unavailable."))
+
+            hp_levels = subprocess.run(
+                ["sh", "-lc", "command -v hp-levels"],
+                capture_output=True, text=True, timeout=4
+            )
+            if hp_levels.returncode == 0:
+                rc, levels = run(["hp-levels", "-r"], timeout=10)
+                sections.append("SUPPLIES (HPLIP, if supported)\n" +
+                                (levels.strip() or "No supply information returned."))
+            else:
+                sections.append(
+                    "SUPPLIES\nInk/toner levels are not exposed by this printer "
+                    "through an installed vendor utility."
+                )
+
+            GLib.idle_add(self.details_text.set_text, "\n\n".join(sections))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_history(self):
+        printer = self.selected_printer()
+        if not printer:
+            self.history_text.set_text("No printer is selected.")
+            return
+        self.history_text.set_text("Loading print history…")
+
+        def worker():
+            rc, out = run(["lpstat", "-W", "completed", "-o", printer], timeout=8)
+            if rc != 0:
+                result = "CUPS did not return completed jobs. History retention may be disabled."
+            else:
+                result = out.strip() or (
+                    "No completed jobs were returned. Your CUPS server may not retain history."
+                )
+            GLib.idle_add(self.history_text.set_text, result)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def refresh_queue(self):
         rc, out = run(["lpstat", "-o"])
         self.queue_text.set_text(out.strip() or "No active print jobs.")
@@ -444,16 +565,12 @@ class PrintDesk(Gtk.Application):
 
         self.queue_timer = GLib.timeout_add_seconds(12, self.refresh_queue)
         self.printer_timer = GLib.timeout_add_seconds(7, self.refresh_printer)
+        self.details_timer = GLib.timeout_add_seconds(60, self.refresh_details)
 
     def on_close(self, *_):
-        if self.queue_timer:
-            GLib.source_remove(self.queue_timer)
-        if self.printer_timer:
-            GLib.source_remove(self.printer_timer)
-        return False
-
-    def on_close(self, *_):
-        if self.queue_timer: GLib.source_remove(self.queue_timer)
+        for timer in (self.queue_timer, self.printer_timer, self.details_timer):
+            if timer:
+                GLib.source_remove(timer)
         return False
 
     def save_appearance(self, *_):
@@ -478,6 +595,7 @@ class PrintDesk(Gtk.Application):
             .card-title {{ font-size: 16px; font-weight: 700; }}
             .muted {{ opacity: .72; }}
             .splash-title {{ font-size: 28px; font-weight: 800; }}
+            .splash-icon {{ margin-bottom: 4px; }}
             .nav-button {{ padding: 10px; }}
             .status {{ padding: 8px; }}
             button.suggested-action {{ background: {accent}; color: white; }}
@@ -492,6 +610,7 @@ class PrintDesk(Gtk.Application):
             .muted {{ color: {muted}; }}
             .status {{ color: {fg}; padding: 8px; }}
             .splash-title {{ color: {fg}; font-size: 28px; font-weight: 800; }}
+            .splash-icon {{ margin-bottom: 4px; }}
             .nav-button {{ color: {fg}; padding: 10px; background: transparent; border: 0; }}
             .nav-button:hover {{ background: alpha({accent}, .18); }}
             entry, spinbutton, dropdown, combobox, textview {{ background: {bg}; color: {fg}; }}
