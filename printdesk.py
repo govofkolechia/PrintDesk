@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """PrintDesk — a GTK 4 desktop front-end for CUPS."""
-import json, os, subprocess, sys, threading, time, socket
+import json, os, subprocess, sys, threading, time, socket, tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -64,6 +64,10 @@ class PrintDesk(Gtk.Application):
         self.on_activate(app)
         paths = [f.get_path() for f in files if f.get_path()]
         if paths:
+            self.files = paths
+            if hasattr(self, "selected_label"):
+                self.selected_label.set_text(f"{len(paths)} file(s) selected")
+            self.update_preview(paths[0], len(paths))
             self.print_files(paths)
 
     def on_activate(self, app):
@@ -226,25 +230,29 @@ class PrintDesk(Gtk.Application):
 
         preview_card = self.card(
             "Live Preview",
-            "Preview area placeholder — document rendering is not enabled yet."
+            "A first-page preview appears here when you select a PDF or image."
         )
-        preview = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        preview.set_halign(Gtk.Align.CENTER)
-        preview.set_valign(Gtk.Align.CENTER)
-        preview.set_hexpand(True)
-        preview.set_size_request(-1, 142)
-        preview.add_css_class("preview-placeholder")
-        preview_icon = Gtk.Image.new_from_icon_name("document-preview-symbolic")
-        preview_icon.set_pixel_size(38)
-        preview.append(preview_icon)
-        preview_label = Gtk.Label(
-            label="Select a file to prepare a preview",
+        self.preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.preview_box.set_halign(Gtk.Align.FILL)
+        self.preview_box.set_hexpand(True)
+        self.preview_box.set_size_request(-1, 300)
+        self.preview_box.add_css_class("preview-placeholder")
+        self.preview_picture = Gtk.Picture()
+        self.preview_picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.preview_picture.set_can_shrink(True)
+        self.preview_picture.set_size_request(360, 250)
+        self.preview_picture.set_hexpand(True)
+        self.preview_picture.set_vexpand(True)
+        self.preview_picture.set_visible(False)
+        self.preview_box.append(self.preview_picture)
+        self.preview_label = Gtk.Label(
+            label="Choose a PDF or image to see its preview",
             xalign=0.5,
             wrap=True
         )
-        preview_label.add_css_class("muted")
-        preview.append(preview_label)
-        preview_card.append(preview)
+        self.preview_label.add_css_class("muted")
+        self.preview_box.append(self.preview_label)
+        preview_card.append(self.preview_box)
         page.append(preview_card)
 
         settings = self.card("Print settings")
@@ -337,7 +345,80 @@ class PrintDesk(Gtk.Application):
                 f = model.get_item(i)
                 if f.get_path(): self.files.append(f.get_path())
             self.selected_label.set_text(f"{len(self.files)} file(s) selected")
+            if self.files:
+                self.update_preview(self.files[0], len(self.files))
         dialog.destroy()
+
+    def update_preview(self, path, file_count=1):
+        """Render an image or the first page of a PDF for the live preview."""
+        if not hasattr(self, "preview_label"):
+            return
+        self._preview_generation = getattr(self, "_preview_generation", 0) + 1
+        generation = self._preview_generation
+        self.preview_picture.set_visible(False)
+        self.preview_picture.set_paintable(None)
+        suffix = Path(path).suffix.lower()
+        self._preview_source = path
+        self.preview_label.set_text("Preparing preview…")
+
+        def worker():
+            preview_path = path
+            temp_dir = None
+            message = ""
+            if suffix == ".pdf":
+                import shutil
+                renderer = shutil.which("pdftoppm")
+                if not renderer:
+                    message = "PDF preview needs Poppler. Install it with: sudo zypper install poppler-tools"
+                    GLib.idle_add(self.finish_preview, generation, None, message, file_count)
+                    return
+                temp_dir = tempfile.mkdtemp(prefix="printdesk-preview-")
+                output = os.path.join(temp_dir, "page")
+                rc, out = run([
+                    renderer, "-f", "1", "-singlefile", "-scale-to", "1100",
+                    "-png", path, output
+                ], timeout=25)
+                rendered = output + ".png"
+                if rc != 0 or not os.path.isfile(rendered):
+                    message = "Could not render this PDF. It may be damaged or password-protected."
+                    GLib.idle_add(self.finish_preview, generation, None, message, file_count)
+                    return
+                preview_path = rendered
+            elif suffix not in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
+                message = "Preview supports PDF and common image files."
+                GLib.idle_add(self.finish_preview, generation, None, message, file_count)
+                return
+            GLib.idle_add(self.finish_preview, generation, preview_path, message, file_count, temp_dir)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_preview(self, generation, preview_path, message, file_count, temp_dir=None):
+        if generation != getattr(self, "_preview_generation", 0):
+            if temp_dir:
+                import shutil
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            return GLib.SOURCE_REMOVE
+        if message:
+            self.preview_label.set_text(message)
+            self.preview_picture.set_visible(False)
+        else:
+            try:
+                texture = Gdk.Texture.new_from_filename(preview_path)
+                self.preview_picture.set_paintable(texture)
+                self.preview_picture.set_visible(True)
+                name = os.path.basename(getattr(self, "_preview_source", "") or preview_path)
+                note = f"Previewing first file — {file_count} file(s) selected"
+                self.preview_label.set_text(note)
+                if temp_dir:
+                    old_dir = getattr(self, "_preview_temp_dir", None)
+                    if old_dir:
+                        import shutil
+                        shutil.rmtree(old_dir, ignore_errors=True)
+                    self._preview_temp_dir = temp_dir
+            except Exception as exc:
+                self.preview_label.set_text(f"Could not load preview: {exc}")
+                self.preview_picture.set_visible(False)
+        return GLib.SOURCE_REMOVE
 
     def print_selected(self, *_):
         if not getattr(self, "files", []):
@@ -640,7 +721,7 @@ class PrintDesk(Gtk.Application):
             .nav-button {{ padding: 10px; }}
             .status {{ padding: 8px; }}
             .technical-output {{ font-family: monospace; font-size: 12px; }}
-            .preview-placeholder {{ min-height: 142px; border: 1px dashed alpha(currentColor, .28); border-radius: 10px; padding: 18px; }}
+            .preview-placeholder {{ min-height: 280px; border: 1px dashed alpha(currentColor, .28); border-radius: 10px; padding: 12px; }}
             button.suggested-action {{ background: {accent}; color: white; }}
             """
         else:
@@ -653,7 +734,7 @@ class PrintDesk(Gtk.Application):
             .muted {{ color: {muted}; }}
             .status {{ color: {fg}; padding: 8px; }}
             .technical-output {{ color: {fg}; font-family: monospace; font-size: 12px; }}
-            .preview-placeholder {{ background: alpha({fg}, .035); border: 1px dashed alpha({fg}, .25); border-radius: 10px; padding: 18px; }}
+            .preview-placeholder {{ background: alpha({fg}, .035); border: 1px dashed alpha({fg}, .25); border-radius: 10px; padding: 12px; }}
             .splash-title {{ color: {fg}; font-size: 28px; font-weight: 800; }}
             .splash-icon {{ margin-bottom: 4px; }}
             .nav-button {{ color: {fg}; padding: 10px; background: transparent; border: 0; }}
