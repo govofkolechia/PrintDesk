@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 try:
     import gi
     gi.require_version("Gtk", "4.0")
-    from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf
+    from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf, Pango
 except Exception as exc:
     print("PrintDesk requires GTK 4 and PyGObject.", file=sys.stderr)
     raise
@@ -127,6 +127,7 @@ class PrintDesk(Gtk.Application):
         sidebar.set_margin_top(18); sidebar.set_margin_start(12); sidebar.set_margin_end(10)
         sidebar.add_css_class("sidebar")
         self.stack = Gtk.Stack()
+        self.stack.set_hexpand(True); self.stack.set_vexpand(True)
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.stack.set_transition_duration(150)
         for label, icon, name in [
@@ -153,17 +154,36 @@ class PrintDesk(Gtk.Application):
         self.appearance_page = self.make_appearance_page()
         self.details_page = self.make_details_page()
         self.history_page = self.make_history_page()
-        self.stack.add_named(self.home_page, "home")
-        self.stack.add_named(self.queue_page, "queue")
-        self.stack.add_named(self.appearance_page, "appearance")
-        self.stack.add_named(self.details_page, "details")
-        self.stack.add_named(self.history_page, "history")
+        self.stack.add_named(self.make_scroll_page(self.home_page), "home")
+        self.stack.add_named(self.make_scroll_page(self.queue_page), "queue")
+        self.stack.add_named(self.make_scroll_page(self.appearance_page), "appearance")
+        self.stack.add_named(self.make_scroll_page(self.details_page), "details")
+        self.stack.add_named(self.make_scroll_page(self.history_page), "history")
         body.append(self.stack)
         body.set_hexpand(True)
         outer.append(body)
         self.window.set_child(outer)
         self.apply_css(self.window)
         self.window.connect("close-request", self.on_close)
+
+    def make_scroll_page(self, content):
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_kinetic_scrolling(True)
+        scroller.set_hexpand(True)
+        scroller.set_vexpand(True)
+        scroller.set_child(content)
+        return scroller
+
+    def prepare_output_label(self, label):
+        label.set_selectable(True)
+        label.set_wrap(True)
+        label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        label.set_max_width_chars(88)
+        label.set_hexpand(True)
+        label.set_halign(Gtk.Align.FILL)
+        label.add_css_class("technical-output")
+        return label
 
     def card(self, title, subtitle=None):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -203,6 +223,29 @@ class PrintDesk(Gtk.Application):
         actions.append(self.selected_label)
         file_card.append(actions)
         page.append(file_card)
+
+        preview_card = self.card(
+            "Live Preview",
+            "Preview area placeholder — document rendering is not enabled yet."
+        )
+        preview = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        preview.set_halign(Gtk.Align.CENTER)
+        preview.set_valign(Gtk.Align.CENTER)
+        preview.set_hexpand(True)
+        preview.set_size_request(-1, 142)
+        preview.add_css_class("preview-placeholder")
+        preview_icon = Gtk.Image.new_from_icon_name("document-preview-symbolic")
+        preview_icon.set_pixel_size(38)
+        preview.append(preview_icon)
+        preview_label = Gtk.Label(
+            label="Select a file to prepare a preview",
+            xalign=0.5,
+            wrap=True
+        )
+        preview_label.add_css_class("muted")
+        preview.append(preview_label)
+        preview_card.append(preview)
+        page.append(preview_card)
 
         settings = self.card("Print settings")
         grid = Gtk.Grid(column_spacing=16, row_spacing=10)
@@ -244,7 +287,7 @@ class PrintDesk(Gtk.Application):
         cancel = Gtk.Button(label="Cancel all jobs"); cancel.connect("clicked", self.cancel_all)
         row.append(refresh); row.append(cancel); page.append(row)
         self.queue_text = Gtk.Label(label="Queue has not been refreshed.", xalign=0, yalign=0)
-        self.queue_text.set_selectable(True); self.queue_text.set_wrap(True)
+        self.prepare_output_label(self.queue_text)
         self.queue_text.set_margin_start(20); self.queue_text.set_margin_top(12)
         page.append(self.queue_text)
         page.append(Gtk.Box(vexpand=True))
@@ -458,8 +501,7 @@ class PrintDesk(Gtk.Application):
         card = self.card("Device information",
             "Live information reported by CUPS and, when available, the printer vendor tools.")
         self.details_text = Gtk.Label(label="Details have not been refreshed yet.", xalign=0, yalign=0)
-        self.details_text.set_selectable(True)
-        self.details_text.set_wrap(True)
+        self.prepare_output_label(self.details_text)
         card.append(self.details_text)
         refresh = Gtk.Button(label="Refresh details")
         refresh.set_halign(Gtk.Align.START)
@@ -488,8 +530,7 @@ class PrintDesk(Gtk.Application):
             label="Completed jobs will appear here if CUPS retains job history.",
             xalign=0, yalign=0
         )
-        self.history_text.set_selectable(True)
-        self.history_text.set_wrap(True)
+        self.prepare_output_label(self.history_text)
         self.history_text.set_margin_start(20)
         self.history_text.set_margin_top(12)
         page.append(self.history_text)
@@ -598,6 +639,8 @@ class PrintDesk(Gtk.Application):
             .splash-icon {{ margin-bottom: 4px; }}
             .nav-button {{ padding: 10px; }}
             .status {{ padding: 8px; }}
+            .technical-output {{ font-family: monospace; font-size: 12px; }}
+            .preview-placeholder {{ min-height: 142px; border: 1px dashed alpha(currentColor, .28); border-radius: 10px; padding: 18px; }}
             button.suggested-action {{ background: {accent}; color: white; }}
             """
         else:
@@ -609,6 +652,8 @@ class PrintDesk(Gtk.Application):
             .page-title {{ color: {fg}; font-size: 25px; font-weight: 700; margin-bottom: 4px; }}
             .muted {{ color: {muted}; }}
             .status {{ color: {fg}; padding: 8px; }}
+            .technical-output {{ color: {fg}; font-family: monospace; font-size: 12px; }}
+            .preview-placeholder {{ background: alpha({fg}, .035); border: 1px dashed alpha({fg}, .25); border-radius: 10px; padding: 18px; }}
             .splash-title {{ color: {fg}; font-size: 28px; font-weight: 800; }}
             .splash-icon {{ margin-bottom: 4px; }}
             .nav-button {{ color: {fg}; padding: 10px; background: transparent; border: 0; }}
